@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""metacheck: cari (dan bersihkan) metadata sensitif di foto, PDF, dan file Office."""
+import argparse, csv, re, sys, zipfile
+from pathlib import Path
+import xml.etree.ElementTree as ET
+from PIL import Image, ImageOps
+from pypdf import PdfReader, PdfWriter
+
+FOTO = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp"}
+OFFICE = {".docx", ".xlsx", ".pptx"}
+PROPS = ("docProps/core.xml", "docProps/app.xml", "docProps/custom.xml")
+URUTAN = {"TINGGI": 0, "SEDANG": 1, "RENDAH": 2}
+
+
+def derajat(dms, ref):
+    d, m, s = (float(x) for x in dms)
+    nilai = d + m / 60 + s / 3600
+    return -nilai if ref in ("S", "W") else nilai
+
+
+def cek_foto(path):
+    with Image.open(path) as img:
+        exif = img.getexif()
+        gps = exif.get_ifd(0x8825)
+        sub = exif.get_ifd(0x8769)
+    hasil = []
+    if 2 in gps and 4 in gps:
+        lat = derajat(gps[2], gps.get(1, "N"))
+        lon = derajat(gps[4], gps.get(3, "E"))
+        hasil.append(("TINGGI", "GPS", f"{lat:.5f}, {lon:.5f}"))
+    for sumber, tag, level, nama in [
+        (exif, 315, "SEDANG", "Penulis"), (exif, 33432, "SEDANG", "Hak cipta"),
+        (sub, 42033, "SEDANG", "Nomor seri kamera"), (sub, 36867, "SEDANG", "Waktu foto"),
+        (exif, 271, "RENDAH", "Merek"), (exif, 272, "RENDAH", "Perangkat"),
+        (exif, 305, "RENDAH", "Software")]:
+        if sumber.get(tag):
+            hasil.append((level, nama, str(sumber[tag])))
+    return hasil
+
+
+def cek_pdf(path):
+    info = PdfReader(path).metadata or {}
+    peta = {"/Author": ("SEDANG", "Penulis"), "/Title": ("RENDAH", "Judul"),
+            "/Creator": ("RENDAH", "Software"), "/Producer": ("RENDAH", "Pembuat PDF"),
+            "/CreationDate": ("RENDAH", "Dibuat")}
+    return [(lv, nama, str(info[k])) for k, (lv, nama) in peta.items() if info.get(k)]
+
+
+def cek_office(path):
+    peta = {"creator": ("SEDANG", "Penulis"), "lastModifiedBy": ("SEDANG", "Pengubah terakhir"),
+            "Company": ("SEDANG", "Organisasi"), "Manager": ("SEDANG", "Manajer"),
+            "title": ("RENDAH", "Judul"), "Application": ("RENDAH", "Software"),
+            "created": ("RENDAH", "Dibuat")}
+    hasil = []
+    with zipfile.ZipFile(path) as z:
+        for nama_file in PROPS[:2]:
+            if nama_file in z.namelist():
+                for el in ET.fromstring(z.read(nama_file)).iter():
+                    tag = el.tag.split("}")[-1]
+                    if tag in peta and el.text:
+                        hasil.append((*peta[tag], el.text))
+    return hasil
+
+
+def bersihkan(path, tujuan):
+    tujuan.parent.mkdir(parents=True, exist_ok=True)
+    ext = path.suffix.lower()
+    if ext in FOTO:
+        with Image.open(path) as img:
+            if getattr(img, "n_frames", 1) > 1:
+                raise ValueError("gambar multi-frame tidak didukung")
+            baru = ImageOps.exif_transpose(img)  # jaga orientasi foto
+            icc = img.info.get("icc_profile")
+            baru.info.clear()
+            opsi = {"icc_profile": icc} if icc else {}
+            if ext in (".jpg", ".jpeg", ".webp"):
+                opsi["quality"] = 95
+            baru.save(tujuan, **opsi)
+    elif ext == ".pdf":
+        writer = PdfWriter()
+        for halaman in PdfReader(path).pages:
+            writer.add_page(halaman)
+        writer.metadata = None
+        writer.write(tujuan)
+    else:
+        with zipfile.ZipFile(path) as lama, zipfile.ZipFile(tujuan, "w", zipfile.ZIP_DEFLATED) as baru:
+            for item in lama.infolist():
+                data = lama.read(item.filename)
+                if item.filename in PROPS:
+                    # kosongkan semua isi teks properti dokumen
+                    akar = ET.fromstring(data)
+                    for el in list(akar):
+                        akar.remove(el)
+                    data = ET.tostring(akar, encoding="utf-8", xml_declaration=True)
+                baru.writestr(item.filename, data)
+
+
+def aman(teks):
+    """Buang karakter kontrol supaya metadata jahat tidak mengacaukan terminal."""
+    return re.sub(r"[^\x20-\x7e\xa0-\uffff]", "", str(teks))[:200]
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Pemeriksa metadata file")
+    ap.add_argument("target", type=Path, help="file atau folder")
+    ap.add_argument("--csv", type=Path, help="simpan laporan ke CSV")
+    ap.add_argument("--bersihkan", type=Path, metavar="FOLDER", help="buat salinan bersih di FOLDER")
+    args = ap.parse_args()
+
+    target = args.target.resolve()
+    if not target.exists():
+        sys.exit(f"Tidak ditemukan: {target}")
+    keluar = args.bersihkan.resolve() if args.bersihkan else None
+    akar = target if target.is_dir() else target.parent
+    if keluar == akar:
+        sys.exit("Folder hasil harus berbeda dari folder asli.")
+
+    files = sorted(target.rglob("*")) if target.is_dir() else [target]
+    baris, jumlah = [], 0
+    for f in files:
+        ext = f.suffix.lower()
+        if not f.is_file() or ext not in FOTO | OFFICE | {".pdf"}:
+            continue
+        if keluar and keluar in f.parents:
+            continue
+        jumlah += 1
+        nama = aman(f.relative_to(akar))
+        try:
+            cek = cek_foto if ext in FOTO else cek_pdf if ext == ".pdf" else cek_office
+            temuan = sorted(cek(f), key=lambda t: URUTAN[t[0]])
+        except Exception as e:
+            print(f"\n{nama}\n  [GAGAL DIBACA] {aman(e)}")
+            continue
+        print(f"\n{nama}")
+        if not temuan:
+            print("  tidak ada metadata yang dicek")
+        for level, jenis, nilai in temuan:
+            print(f"  [{level}] {jenis}: {aman(nilai)}")
+            baris.append((nama, level, jenis, aman(nilai)))
+        if keluar:
+            try:
+                bersihkan(f, keluar / f.relative_to(akar))
+                print("  -> salinan bersih dibuat")
+            except Exception as e:
+                print(f"  -> gagal dibersihkan: {aman(e)}")
+
+    tinggi = sum(1 for b in baris if b[1] == "TINGGI")
+    print(f"\nDiperiksa: {jumlah} file | Temuan: {len(baris)} | Risiko tinggi: {tinggi}")
+    if args.csv:
+        with open(args.csv, "w", newline="", encoding="utf-8") as fh:
+            w = csv.writer(fh)
+            w.writerow(["file", "risiko", "jenis", "nilai"])
+            for b in baris:  # cegah formula injection saat dibuka di spreadsheet
+                w.writerow(["'" + x if x[:1] in ("=", "+", "@") else x for x in b])
+
+
+if __name__ == "__main__":
+    main()
