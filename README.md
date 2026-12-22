@@ -16,7 +16,7 @@ File yang kamu bagikan bisa menyimpan lokasi GPS, nama penulis, atau tipe perang
 ## Instalasi
 
 ```bash
-git clone https://github.com/USERNAME/metacheck.git
+git clone https://github.com/erikbintang/metacheck.git
 cd metacheck
 ```
 
